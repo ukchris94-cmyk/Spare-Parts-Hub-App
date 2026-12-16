@@ -23,6 +23,7 @@ import {
 import { sendTransactionalEmail } from "../services/email";
 import { InvalidPhoneNumberError, maskPhone, normalizeNigerianPhone } from "../services/phoneNumbers";
 import { hashPassword, verifyPassword } from "../services/passwords";
+import { passwordResetEmail, passwordResetPage, passwordResetPageHeaders, passwordResetPagePath } from "../services/passwordResetEmail";
 
 const router = Router();
 const PUBLIC_ROLES = ["mechanic", "vendor", "dispatcher", "user"] as const;
@@ -572,7 +573,11 @@ router.post("/verify-reset-code", loginLimiter, async (req: Request, res: Respon
   }
 });
 
-router.post("/reset-password", loginLimiter, async (req: Request, res: Response) => {
+router.get(passwordResetPagePath, (_req, res) => {
+  res.set(passwordResetPageHeaders).type("html").send(passwordResetPage);
+});
+
+router.post(passwordResetPagePath, loginLimiter, async (req: Request, res: Response) => {
   const phoneReset = z.object({ resetToken: z.string().min(32).max(256), newPassword: passwordSchema }).safeParse(req.body);
   if (phoneReset.success) {
     const tokenHash = resetTokenHash(phoneReset.data.resetToken);
@@ -753,13 +758,7 @@ async function sendLegacyPasswordReset(email: string): Promise<void> {
      ON CONFLICT (email) DO UPDATE SET token_hash = EXCLUDED.token_hash, expires_at = EXCLUDED.expires_at, created_at = NOW()`,
     [email, hashOpaqueToken(rawToken)]
   );
-  const resetLink = `${env.APP_DEEP_LINK_SCHEME}://reset-password?email=${encodeURIComponent(email)}&token=${encodeURIComponent(rawToken)}`;
-  await sendTransactionalEmail({
-    to: email,
-    subject: "Reset your QuickServe password",
-    text: `Open this link to reset your QuickServe password: ${resetLink}\n\nThis one-time link expires in 15 minutes.`,
-    template: "password-reset",
-  });
+  await sendTransactionalEmail(passwordResetEmail(email, rawToken));
 }
 
 async function handleVerifyEmail(req: Request, res: Response): Promise<void> {
