@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { AddressInfo } from "node:net";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import express from "express";
+import helmet from "helmet";
 import authRouter from "./auth";
+import { env } from "../config/env";
 import * as database from "../db";
+import * as emailService from "../services/email";
 import { hashPassword } from "../services/passwords";
 
 type JsonBody = Record<string, unknown>;
 
-async function postLogin(body: JsonBody): Promise<{ status: number; body: JsonBody }> {
+async function authRequest(path: string, init?: RequestInit): Promise<Response> {
   const app = express();
+  app.use(helmet());
   app.use(express.json());
   app.use("/api/auth", authRouter);
   const server = app.listen(0, "127.0.0.1");
@@ -19,15 +25,23 @@ async function postLogin(body: JsonBody): Promise<{ status: number; body: JsonBo
   });
   try {
     const address = server.address() as AddressInfo;
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    return { status: response.status, body: await response.json() as JsonBody };
+    return await fetch(`http://127.0.0.1:${address.port}/api/auth${path}`, init);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+}
+
+function postAuth(path: string, body: JsonBody): Promise<Response> {
+  return authRequest(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function postLogin(body: JsonBody): Promise<{ status: number; body: JsonBody }> {
+  const response = await postAuth("/login", body);
+  return { status: response.status, body: await response.json() as JsonBody };
 }
 
 function mockUser(passwordHash: string, verified = true) {
@@ -104,4 +118,72 @@ test("successful login issues both token types and a complete session", async ()
     db.query = originalQuery;
     db.pool.connect = originalConnect;
   }
+});
+
+test("email password recovery sends a clickable HTTPS link and a pasteable token", async (t) => {
+  const address = "buyer+reset@gmail.com";
+  const db = database as { query: typeof database.query };
+  const mail = emailService as { sendTransactionalEmail: typeof emailService.sendTransactionalEmail };
+  const config = env as { PUBLIC_API_URL?: string };
+  const previousApiUrl = config.PUBLIC_API_URL;
+  let sentEmail: Parameters<typeof mail.sendTransactionalEmail>[0] | undefined;
+  let savedHash: unknown;
+  t.mock.method(db, "query", async (sql: string, parameters: unknown[]) => {
+    if (sql.includes("INSERT INTO password_reset_tokens")) {
+      savedHash = parameters[1];
+      return { rows: [] };
+    }
+    assert.match(sql, /SELECT id, email, role FROM users/);
+    return { rows: [{ id: "usr_test", email: address, role: "admin" }] };
+  });
+  t.mock.method(mail, "sendTransactionalEmail", async (message: NonNullable<typeof sentEmail>) => {
+    sentEmail = message;
+  });
+  config.PUBLIC_API_URL = "https://backend.example.test/api/";
+  try {
+    const response = await postAuth("/forgot-password", { identifier: address });
+    assert.equal(response.status, 200);
+  } finally {
+    config.PUBLIC_API_URL = previousApiUrl;
+  }
+
+  assert.ok(sentEmail);
+  assert.doesNotMatch(sentEmail.text, /gmail\.com|sparepartshubmobileclean:\/\//);
+  const linkText = sentEmail.text.match(/^https:\/\/\S+$/m)?.[0];
+  assert.ok(linkText);
+  const landingUrl = new URL(linkText);
+  assert.equal(landingUrl.origin, "https://backend.example.test");
+  assert.equal(landingUrl.pathname, "/api/auth/reset-password");
+  assert.equal(landingUrl.search, "");
+  assert.ok(sentEmail.html?.includes(`href="${linkText.replace(/&/g, "&amp;")}"`));
+
+  const token = sentEmail.text.match(/^Reset token: ([0-9a-f]{64})$/m)?.[1];
+  assert.ok(token);
+  assert.equal(savedHash, createHash("sha256").update(token).digest("hex"));
+
+  const page = await authRequest("/reset-password");
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get("cache-control"), "no-store");
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const html = await page.text();
+  assert.ok(!html.includes(token));
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script);
+  const scriptHash = createHash("sha256").update(script).digest("base64");
+  assert.ok(page.headers.get("content-security-policy")?.includes(`'sha256-${scriptHash}'`));
+
+  const appLink = { href: "", hidden: true, dataset: { scheme: env.APP_DEEP_LINK_SCHEME } };
+  const pageContext = {
+    URLSearchParams,
+    document: { getElementById: () => appLink },
+  };
+  runInNewContext(script, { ...pageContext, window: { location: { hash: "" } } });
+  assert.equal(appLink.hidden, true);
+  runInNewContext(script, { ...pageContext, window: { location: { hash: landingUrl.hash } } });
+  assert.equal(appLink.hidden, false);
+  const deepLink = new URL(appLink.href);
+  assert.equal(deepLink.protocol, `${env.APP_DEEP_LINK_SCHEME}:`);
+  assert.equal(deepLink.hostname, "reset-password");
+  assert.equal(deepLink.searchParams.get("email"), address);
+  assert.equal(deepLink.searchParams.get("token"), token);
 });
